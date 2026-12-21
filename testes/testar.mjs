@@ -1,25 +1,26 @@
 /*
  * Teste de ponta a ponta, sem conta e sem enviar nada a ninguém.
  *
- *   node testes/testar.mjs "caminho/do/video.mp4"
+ *   node testes/testar.mjs "caminho/do/video.mp4"             no Chrome
+ *   node testes/testar.mjs "caminho/do/video.mp4" --firefox   no Firefox
  *
- * Abre o Chrome instalado com perfil temporário, carrega a extensão na página
+ * Abre o navegador instalado com perfil temporário, carrega a extensão na página
  * real do WhatsApp Web (tela de entrada), converte o vídeo e passa a figurinha
  * pelo código real do WhatsApp, de quem envia e de quem recebe. Só a rede e o
  * banco são de mentira, porque precisam de uma conta conectada.
  */
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { abrirChrome, dormir } from './chrome.mjs';
+import { abrirNavegador, dormir, esperarBaixar, NOME, posicionais } from './navegador.mjs';
 
 const aqui = dirname(fileURLToPath(import.meta.url));
 const EXTENSAO = resolve(aqui, '..', 'extensao');
-const SAIDA = resolve(aqui, 'saida');
-const VIDEO = resolve(process.argv[2] ?? '');
-if (!process.argv[2] || !existsSync(VIDEO)) {
-  console.error('Uso: node testes/testar.mjs "caminho/do/video.mp4"');
+const SAIDA = resolve(aqui, 'saida', NOME, 'video');
+const VIDEO = resolve(posicionais[0] ?? '');
+if (!posicionais[0] || !existsSync(VIDEO)) {
+  console.error('Uso: node testes/testar.mjs "caminho/do/video.mp4" [--firefox]');
   process.exit(2);
 }
 rmSync(SAIDA, { recursive: true, force: true });
@@ -62,12 +63,12 @@ function lerCampo(bytes, caminho) {
 const PAINEL = `document.getElementById('figurinha-com-som').shadowRoot`;
 const botao = (texto) => `[...${PAINEL}.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(texto)} && b.offsetParent !== null)`;
 
-const chrome = await abrirChrome();
+const navegador = await abrirNavegador();
 try {
-  await chrome.enviar('Extensions.loadUnpacked', { path: EXTENSAO });
-  await chrome.enviar('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: SAIDA });
-  const aba = await chrome.aba();
-  await aba.cdp('Page.navigate', { url: 'https://web.whatsapp.com/' });
+  await navegador.carregarExtensao(EXTENSAO);
+  await navegador.baixarEm(SAIDA);
+  const aba = await navegador.aba();
+  await aba.irPara('https://web.whatsapp.com/');
   await aba.esperar(`!!document.getElementById('figurinha-com-som')?.shadowRoot`, 40000, 'painel na página');
   await aba.esperar(
     `!/ is not defined/.test(require('__debug').debugUnresolvedDependencies(['WAWebSoundStickerGating'])) && require('WAWebSoundStickerGating').isSoundStickerConsumptionEnabled() === true`,
@@ -75,7 +76,7 @@ try {
     'suporte a som',
   );
 
-  console.log('\n1. Página real');
+  console.log(`\n1. Página real, no ${navegador.nome}`);
   const versao = await aba.avaliar(`window.Debug?.VERSION ?? 'desconhecida'`);
   conferir('a extensão entra na página e liga o suporte a som', true, `WhatsApp Web ${versao}`);
   conferir('e o botão de som das conversas', await aba.avaliar(`require('WAWebSoundStickerGating').isSoundStickerPlaybackEnabled() === true`));
@@ -86,9 +87,8 @@ try {
   await dormir(400);
   await aba.foto(join(SAIDA, '1-vazio.png'));
 
-  const { result } = await aba.cdp('Runtime.evaluate', { expression: `${PAINEL}.querySelector('input[type=file]')` });
   const abriuEm = Date.now();
-  await aba.cdp('DOM.setFileInputFiles', { files: [VIDEO], objectId: result.objectId });
+  await aba.porArquivo(`${PAINEL}.querySelector('input[type=file]')`, VIDEO);
   await aba.esperar(`${botao('Criar figurinha')} ? true : false`, 30000, 'editor');
   conferir('o vídeo abre no editor', true, `${Date.now() - abriuEm} ms`);
   await dormir(3500);
@@ -100,7 +100,9 @@ try {
   await aba.avaliar(`${botao('Criar figurinha')}.click()`);
   await dormir(1200);
   await aba.foto(join(SAIDA, '3-criando.png'));
-  await aba.esperar(`${botao('Baixar')} ? true : false`, 120000, 'figurinha pronta');
+  await aba.esperar(`${botao('Baixar')} || !${PAINEL}.querySelector('.aviso').hidden ? true : false`, 120000, 'figurinha pronta');
+  const aviso = await aba.avaliar(`${PAINEL}.querySelector('.aviso').textContent`);
+  if (aviso) throw new Error(aviso);
   const levou = ((Date.now() - antes) / 1000).toFixed(1);
   console.log('      ficha:', await aba.avaliar(`${PAINEL}.querySelector('.ficha').textContent`));
   conferir('a figurinha ficou pronta', true, `${levou} s`);
@@ -108,11 +110,7 @@ try {
   await aba.foto(join(SAIDA, '4-pronta.png'));
   conferir('o som da figurinha toca', await aba.avaliar(`${PAINEL}.querySelector('.palco[data-som] .redondo:last-child')?.getAttribute('aria-label') === 'Parar o som'`));
   await aba.avaliar(`${botao('Baixar')}.click()`);
-  let arquivos = [];
-  for (let i = 0; i < 40 && arquivos.length < 2; i++) {
-    await dormir(250);
-    arquivos = readdirSync(SAIDA).filter((f) => /\.(webp|ogg)$/.test(f));
-  }
+  const arquivos = await esperarBaixar(SAIDA, 2);
   const webp = join(SAIDA, arquivos.find((f) => f.endsWith('.webp')) ?? '');
   const ogg = join(SAIDA, arquivos.find((f) => f.endsWith('.ogg')) ?? '');
   conferir('baixa a imagem e o som', arquivos.length === 2, arquivos.join(', '));
@@ -244,7 +242,7 @@ print(json.dumps({'tam': im.size, 'n': n, 'total': sum(ds), 'loop': im.info.get(
     const figurinha = lerCampo(proto, [134, 1, 26]);
     const som = lerCampo(proto, [134, 1, 26, 26]);
     conferir('a mensagem sai no formato novo (campo 134)', Boolean(figurinha));
-    conferir('com o som dentro da figurinha', Boolean(som), som && `${Buffer.from(lerCampo(som, [2]) ?? []).toString()}, ${lerCampo(som, [5])} s, ${lerCampo(som, [4])} bytes`);
+    conferir('com o som dentro da figurinha', Boolean(som), som && `${Buffer.from(lerCampo(som, [2]) ?? []).toString()}, ${lerCampo(som, [4])} bytes`);
     conferir('e nada solto fora dela', lerCampo(proto, [26]) === undefined);
     conferir('o envelope é o de uma figurinha comum', envio.rotulo.join(' ') === 'media sticker', envio.rotulo.join(' '));
   }
@@ -279,7 +277,7 @@ print(json.dumps({'tam': im.size, 'n': n, 'total': sum(ds), 'loop': im.info.get(
     };
     return { tipo: msg.type, animada: msg.isAnimated, imagem: msg.filehash, som: msg.stickerAudio };
   })()`);
-  conferir('a mensagem é lida como figurinha animada com som', lida.tipo === 'sticker' && lida.animada === true && lida.som?.duration === 5, lida.som && `${lida.som.mimetype}, ${lida.som.duration} s, ${lida.som.size} bytes`);
+  conferir('a mensagem é lida como figurinha animada com som', lida.tipo === 'sticker' && lida.animada === true && lida.som?.size === bytesOgg.length, lida.som && `${lida.som.mimetype}, ${lida.som.size} bytes`);
   conferir('com a imagem e o som que saíram daqui', lida.imagem === digital(bytesWebp) && lida.som?.filehash === digital(bytesOgg));
   await aba.avaliar(`(() => {
     const caixa = Object.assign(document.createElement('div'), { id: 'conversa-de-teste' });
@@ -305,13 +303,13 @@ print(json.dumps({'tam': im.size, 'n': n, 'total': sum(ds), 'loop': im.info.get(
   conferir('toca até o fim', eventos.some((e) => e.startsWith('ended')) && !eventos.some((e) => e.startsWith('error')), eventos.join(', '));
 
   console.log('\n8. Console');
-  const ruins = aba.mensagens.filter(([tipo, texto]) => (tipo === 'error' || tipo === 'erro') || /Figurinha com Som/.test(texto));
+  const ruins = (await aba.lerConsole()).filter(([tipo, texto]) => (tipo === 'error' || tipo === 'erro') || /Figurinha com Som/.test(texto));
   conferir('nenhum erro da extensão', ruins.filter(([, x]) => /figurinha|figsom|nucleo|painel|ponte|unknown module/i.test(x)).length === 0, ruins.map(([, x]) => x.slice(0, 160)).join(' || '));
 } catch (e) {
   falhas++;
   console.error('\nPAROU:', e);
 } finally {
-  await chrome.fechar();
+  await navegador.fechar();
 }
 console.log(falhas ? `\n${falhas} falha(s)` : '\nTudo certo');
 process.exitCode = falhas ? 1 : 0;

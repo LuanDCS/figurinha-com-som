@@ -1,19 +1,20 @@
 /*
  * Cenários variados da extensão, na tela de entrada do WhatsApp Web, sem conta.
  *
- *   node testes/cenarios.mjs
+ *   node testes/cenarios.mjs             no Chrome
+ *   node testes/cenarios.mjs --firefox   no Firefox
  *
  * Cria os arquivos de teste com o ffmpeg na primeira vez.
  */
-import { mkdirSync, readdirSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, existsSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { abrirChrome, dormir } from './chrome.mjs';
+import { abrirNavegador, dormir, esperarBaixar, NOME } from './navegador.mjs';
 
 const aqui = dirname(fileURLToPath(import.meta.url));
 const EXTENSAO = resolve(aqui, '..', 'extensao');
-const SAIDA = resolve(aqui, 'saida', 'cenarios');
+const SAIDA = resolve(aqui, 'saida', NOME, 'cenarios');
 const MIDIA = resolve(aqui, 'saida', 'midia');
 rmSync(SAIDA, { recursive: true, force: true });
 mkdirSync(SAIDA, { recursive: true });
@@ -21,7 +22,12 @@ mkdirSync(MIDIA, { recursive: true });
 
 const ff = (nome, ...args) => {
   const destino = join(MIDIA, nome);
-  if (!existsSync(destino)) execFileSync('ffmpeg', ['-y', '-v', 'error', ...args, destino]);
+  if (!existsSync(destino)) {
+    // Pronto de uma vez: os dois navegadores podem ser testados ao mesmo tempo.
+    const parcial = join(MIDIA, `${process.pid}-${nome}`);
+    execFileSync('ffmpeg', ['-y', '-v', 'error', ...args, parcial]);
+    renameSync(parcial, destino);
+  }
   return destino;
 };
 const x264 = ['-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p'];
@@ -54,22 +60,18 @@ const verWebp = (c) => JSON.parse(execFileSync('python', ['-c', PY, c], { encodi
 const verOgg = (c) => JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', c], { encoding: 'utf8' }));
 
 const P = `document.getElementById('figurinha-com-som').shadowRoot`;
-const chrome = await abrirChrome();
+const navegador = await abrirNavegador();
 try {
-  await chrome.enviar('Extensions.loadUnpacked', { path: EXTENSAO });
-  const aba = await chrome.aba();
-  await aba.cdp('Page.setInterceptFileChooserDialog', { enabled: true });
-  await aba.cdp('Page.navigate', { url: 'https://web.whatsapp.com/' });
+  await navegador.carregarExtensao(EXTENSAO);
+  const aba = await navegador.aba();
+  await aba.irPara('https://web.whatsapp.com/');
   await aba.esperar(`!!document.getElementById('figurinha-com-som')?.shadowRoot`, 40000, 'painel');
   await aba.esperar(`typeof window.require === 'function' && document.body.innerText.length > 50`, 30000, 'página pronta');
   await aba.avaliar(`${P}.querySelector('.aba').click()`);
 
   const visivel = (seletor) => aba.avaliar(`(() => { const e = ${P}.querySelector(${JSON.stringify(seletor)}); return !!e && e.offsetParent !== null })()`);
   const clicar = (texto) => aba.avaliar(`(() => { const b = [...${P}.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(texto)} && b.offsetParent !== null); if (!b) throw new Error('sem botão ' + ${JSON.stringify(texto)}); b.click(); return true })()`);
-  const por = async (n, arquivo) => {
-    const { result } = await aba.cdp('Runtime.evaluate', { expression: `${P}.querySelectorAll('input[type=file]')[${n}]` });
-    await aba.cdp('DOM.setFileInputFiles', { files: [arquivo], objectId: result.objectId });
-  };
+  const por = (n, arquivo) => aba.porArquivo(`${P}.querySelectorAll('input[type=file]')[${n}]`, arquivo);
   const abrir = async (arquivo) => {
     await por(0, arquivo);
     await dormir(150);
@@ -93,14 +95,9 @@ try {
     const ficha = await texto('.ficha');
     const pasta = join(SAIDA, `${++numero}-${nome}`);
     mkdirSync(pasta);
-    await chrome.enviar('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: pasta });
+    await navegador.baixarEm(pasta);
     await clicar('Baixar');
-    const quer = ficha.includes('sem som') ? 1 : 2;
-    let lista = [];
-    for (let i = 0; i < 60 && lista.length < quer; i++) {
-      await dormir(200);
-      lista = readdirSync(pasta).filter((f) => /\.(webp|ogg)$/.test(f));
-    }
+    const lista = await esperarBaixar(pasta, ficha.includes('sem som') ? 1 : 2);
     const w = lista.find((f) => f.endsWith('.webp'));
     const o = lista.find((f) => f.endsWith('.ogg'));
     console.log(`      ${nome}: ${ficha.replace(/\s+/g, ' ')}  [${((Date.now() - antes) / 1000).toFixed(1)} s]`);
@@ -172,7 +169,8 @@ try {
   console.log('\nGravação sem duração no arquivo');
   await abrir(M.semduracao);
   r = await criar('sem-duracao');
-  conferir('cria mesmo assim', verWebp(r.webp).total >= 4900);
+  w = verWebp(r.webp);
+  conferir('cria mesmo assim, sem congelar', w.total >= 4900 && w.n > 60, `${w.n} quadros, ${w.total} ms`);
 
   console.log('\nVídeo longo');
   await abrir(M.longo);
@@ -189,11 +187,8 @@ try {
   await abrir(M.largo);
   const ponto = async (seletor) =>
     aba.avaliar(`(() => { const r = ${P}.querySelector(${JSON.stringify(seletor)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, l: r.left, w: r.width } })()`);
-  const mouse = (type, x, y) => aba.cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
   const arrastar = async (de, dx) => {
-    await mouse('mousePressed', de.x, de.y);
-    for (let i = 1; i <= 6; i++) await mouse('mouseMoved', de.x + (dx * i) / 6, de.y);
-    await mouse('mouseReleased', de.x + dx, de.y);
+    await aba.arrastar(de.x, de.y, dx);
     await dormir(150);
   };
   const tempos = () => aba.avaliar(`[...${P}.querySelectorAll('.passos output')].map(o => o.textContent)`);
@@ -232,13 +227,13 @@ try {
   conferir('avisa em vez de travar', (await texto('.aviso')).includes('Não consegui abrir'), await texto('.aviso'));
 
   console.log('\nConsole');
-  const ruins = aba.mensagens.filter(([tipo, x]) => (tipo === 'error' || tipo === 'erro' || tipo === 'warning') && /figurinha|figsom|nucleo|painel|ponte|unknown module/i.test(x));
+  const ruins = (await aba.lerConsole()).filter(([tipo, x]) => (tipo === 'error' || tipo === 'erro' || tipo === 'warning') && /figurinha|figsom|nucleo|painel|ponte|unknown module/i.test(x));
   conferir('nenhum erro da extensão', ruins.length === 0, ruins.map(([, x]) => x.slice(0, 200)).join(' || '));
 } catch (e) {
   falhas++;
   console.error('\nPAROU:', e);
 } finally {
-  await chrome.fechar();
+  await navegador.fechar();
 }
 console.log(falhas ? `\n${falhas} falha(s)` : '\nTudo certo');
 process.exitCode = falhas ? 1 : 0;

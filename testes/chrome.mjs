@@ -3,7 +3,7 @@
  * Abre o Chrome instalado com um perfil temporário, sem som e sem janela.
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -67,26 +67,29 @@ export async function abrirChrome({ visivel = false } = {}) {
     });
 
   return {
+    nome: 'Chrome',
     enviar,
-    ouvir(fn) {
-      ouvintes.add(fn);
-      return () => ouvintes.delete(fn);
+    async carregarExtensao(pasta) {
+      await enviar('Extensions.loadUnpacked', { path: pasta });
+    },
+    async baixarEm(pasta) {
+      await enviar('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: pasta });
     },
     async aba(url = 'about:blank') {
       const { targetId } = await enviar('Target.createTarget', { url, newWindow: true, width: 1280, height: 860 });
       const { sessionId } = await enviar('Target.attachToTarget', { targetId, flatten: true });
       const cdp = (metodo, params) => enviar(metodo, params, sessionId);
       const aba = {
-        cdp,
-        sessionId,
         mensagens: [],
-        async avaliar(expressao, { gesto = true, contextId } = {}) {
+        async irPara(url) {
+          await cdp('Page.navigate', { url });
+        },
+        async avaliar(expressao, { gesto = true } = {}) {
           const r = await cdp('Runtime.evaluate', {
             expression: expressao,
             awaitPromise: true,
             returnByValue: true,
             userGesture: gesto,
-            contextId,
           });
           if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
           return r.result.value;
@@ -105,8 +108,20 @@ export async function abrirChrome({ visivel = false } = {}) {
             await dormir(120);
           }
         },
+        async porArquivo(expressao, arquivo) {
+          const { result } = await cdp('Runtime.evaluate', { expression: expressao });
+          await cdp('DOM.setFileInputFiles', { files: [arquivo], objectId: result.objectId });
+        },
+        async arrastar(x, y, dx) {
+          const mouse = (type, em) => cdp('Input.dispatchMouseEvent', { type, x: em, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
+          await mouse('mousePressed', x);
+          for (let i = 1; i <= 6; i++) await mouse('mouseMoved', x + (dx * i) / 6);
+          await mouse('mouseReleased', x + dx);
+        },
+        async lerConsole() {
+          return aba.mensagens;
+        },
         async foto(caminho, recorte) {
-          const { writeFileSync } = await import('node:fs');
           const { data } = await cdp('Page.captureScreenshot', { format: 'png', ...(recorte && { clip: { ...recorte, scale: 1 } }) });
           writeFileSync(caminho, Buffer.from(data, 'base64'));
         },
@@ -119,6 +134,7 @@ export async function abrirChrome({ visivel = false } = {}) {
       });
       await cdp('Runtime.enable');
       await cdp('Page.enable');
+      await cdp('Page.setInterceptFileChooserDialog', { enabled: true });
       await cdp('Log.enable');
       // Nem os relatórios que o próprio WhatsApp manda: nos testes, nada sai.
       await cdp('Network.enable');

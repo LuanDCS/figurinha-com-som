@@ -28,6 +28,13 @@
 
   // ------------------------------------------------------------------ bytes
 
+  // No Firefox, a página e a extensão não leem os bytes uma da outra: cada lado precisa de uma cópia sua.
+  const FIREFOX = typeof cloneInto === 'function';
+  const copiarPara = (dados, dono) => (FIREFOX ? cloneInto(dados, dono) : dados);
+  const nossos = (dados) => copiarPara(dados, globalThis);
+  const daPagina = (dados) => copiarPara(dados, window);
+  const lerBytes = async (blob) => new Uint8Array(nossos(await blob.arrayBuffer()));
+
   function juntar(...partes) {
     const total = partes.reduce((n, p) => n + p.length, 0);
     const saida = new Uint8Array(total);
@@ -193,7 +200,7 @@
 
   /** Recorta o som (mono, 48 kHz), com entrada e saída suaves, e comprime em Opus. */
   async function codificarSom(buffer, { inicio, duracao, volume = 1, taxaBits = 64000, sinal }) {
-    if (typeof AudioEncoder === 'undefined') throw new Error('Este navegador não sabe comprimir áudio. Atualize o Chrome.');
+    if (typeof AudioEncoder === 'undefined') throw new Error('Este navegador não sabe comprimir áudio. Atualize o navegador.');
     const amostras = Math.max(BLOCO, Math.round(duracao * TAXA));
     const offline = new OfflineAudioContext(1, amostras, TAXA);
     const fonte = offline.createBufferSource();
@@ -209,7 +216,8 @@
     fonte.start(0, inicio, duracao);
     const pronto = await offline.startRendering();
     checar(sinal);
-    const pcm = pronto.getChannelData(0);
+    const pcm = new Float32Array(pronto.length);
+    pronto.copyFromChannel(pcm, 0);
     for (let i = 0; i < pcm.length; i++) pcm[i] = limitar(pcm[i], -1, 1);
 
     const pacotes = [];
@@ -220,7 +228,7 @@
         const bytes = new Uint8Array(parte.byteLength);
         parte.copyTo(bytes);
         pacotes.push(bytes);
-        const extra = meta?.decoderConfig?.description;
+        const extra = nossos(meta?.decoderConfig?.description);
         if (extra) {
           const e = ArrayBuffer.isView(extra)
             ? new Uint8Array(extra.buffer, extra.byteOffset, extra.byteLength)
@@ -240,7 +248,7 @@
       opus: { frameDuration: 20000 },
     };
     const suporte = await AudioEncoder.isConfigSupported(config);
-    if (!suporte.supported) throw new Error('Este navegador não sabe comprimir áudio em Opus. Atualize o Chrome.');
+    if (!suporte.supported) throw new Error('Este navegador não sabe comprimir áudio em Opus. Atualize o navegador.');
     codificador.configure(config);
     // Sobra no fim para o atraso do codificador não comer o último pedacinho do som.
     const total = Math.ceil((amostras + preSalto) / BLOCO) * BLOCO;
@@ -253,7 +261,7 @@
         numberOfFrames: BLOCO,
         numberOfChannels: 1,
         timestamp: Math.round((pos / TAXA) * 1e6),
-        data: bloco,
+        data: daPagina(bloco),
       });
       codificador.encode(dados);
       dados.close();
@@ -293,6 +301,86 @@
   const erroDeFormato = (causa) =>
     new Error('Não consegui abrir este arquivo. Use vídeo MP4, WebM ou MOV, ou uma imagem.', { cause: causa });
 
+  /**
+   * Gravação de tela em WebM costuma vir sem índice, e aí o Firefox para no quadro errado
+   * quando busca um instante. Devolve o mesmo vídeo com o índice (Cues) na frente dos dados.
+   */
+  async function comIndice(arquivo) {
+    const comeco = await lerBytes(arquivo.slice(0, 65536));
+    const temId = (id, pos) => id.every((v, i) => comeco[pos + i] === v);
+    if (!temId([0x1a, 0x45, 0xdf, 0xa3], 0)) return arquivo; // não é WebM
+    if (comeco.some((_, pos) => temId([0x1c, 0x53, 0xbb, 0x6b], pos))) return arquivo; // já tem índice
+
+    const bytes = await lerBytes(arquivo);
+    const elemento = (pos) => {
+      const n = Math.clz32(bytes[pos]) - 23;
+      const m = Math.clz32(bytes[pos + n]) - 23;
+      if (!(n <= 4 && m <= 8)) throw new Error('WebM estranho');
+      const id = bytes.subarray(pos, pos + n).reduce((v, b) => v * 256 + b, 0);
+      const maximo = 2 ** (7 * m) - 1; // tamanho todo em 1: não informado
+      const tamanho = bytes.subarray(pos + n + 1, pos + n + m).reduce((v, b) => v * 256 + b, bytes[pos + n] & (2 ** (8 - m) - 1));
+      const dados = pos + n + m;
+      return { id, pos, m, dados, fim: tamanho >= maximo ? Infinity : dados + tamanho };
+    };
+    const filhos = (pai) => {
+      const lista = [];
+      for (let pos = pai.dados; pos < pai.fim; pos = lista.at(-1).fim) lista.push(elemento(pos));
+      return lista;
+    };
+    const numero = (e) => bytes.subarray(e.dados, e.fim).reduce((v, b) => v * 256 + b, 0);
+
+    let segmento = elemento(0);
+    while (segmento.id !== 0x18538067) segmento = elemento(segmento.fim);
+    const inteiros = []; // os quadros do vídeo que não dependem de outro
+    let trilha = null;
+    let primeiro = null;
+    let grupo = null;
+    let tempo = 0;
+    for (let pos = segmento.dados; pos < bytes.length; ) {
+      const e = elemento(pos);
+      if (e.id === 0x1f43b675) {
+        grupo = e.pos;
+        primeiro ??= e.pos;
+        pos = e.dados; // entra no grupo: o tamanho dele nem sempre vem informado
+        continue;
+      }
+      if (e.id === 0x1654ae6b) {
+        for (const t of filhos(e).filter((x) => x.id === 0xae)) {
+          const campos = Object.fromEntries(filhos(t).map((x) => [x.id, x]));
+          if (numero(campos[0x83]) === 1) trilha ??= numero(campos[0xd7]);
+        }
+      } else if (e.id === 0xe7) tempo = numero(e);
+      else if (e.id === 0xa3 || e.id === 0xa0) {
+        const partes = e.id === 0xa0 ? filhos(e) : null;
+        const { dados } = partes ? partes.find((x) => x.id === 0xa1) : e;
+        const inteiro = partes ? !partes.some((x) => x.id === 0xfb) : bytes[dados + 3] & 0x80;
+        if (inteiro && (bytes[dados] & 0x7f) === trilha) {
+          inteiros.push({ tempo: tempo + (((bytes[dados + 1] << 24) >> 16) | bytes[dados + 2]), grupo });
+        }
+      }
+      pos = e.fim;
+    }
+    if (!inteiros.length) return arquivo;
+
+    const caixa = (id, ...partes) => juntar(new Uint8Array([id, 0x80 | partes.reduce((n, p) => n + p.length, 0)]), ...partes);
+    const u64 = (n) => {
+      const b = new Uint8Array(8);
+      new DataView(b.buffer).setBigUint64(0, BigInt(n));
+      return b;
+    };
+    const TAMANHO_DO_PONTO = 27;
+    const desvio = 12 + inteiros.length * TAMANHO_DO_PONTO - segmento.dados;
+    const pontos = inteiros.map((q) =>
+      caixa(0xbb, caixa(0xb3, u64(q.tempo)), caixa(0xb7, caixa(0xf7, new Uint8Array([trilha])), caixa(0xf1, u64(q.grupo + desvio)))),
+    );
+    const tamanhoDoIndice = u64(inteiros.length * TAMANHO_DO_PONTO);
+    tamanhoDoIndice[0] = 0x01;
+    const cabeca = bytes.slice(0, primeiro);
+    cabeca.fill(0xff, segmento.dados - segmento.m, segmento.dados); // o segmento cresceu: tamanho não informado
+    cabeca[segmento.dados - segmento.m] = 2 ** (9 - segmento.m) - 1;
+    return new Blob([cabeca, new Uint8Array([0x1c, 0x53, 0xbb, 0x6b]), tamanhoDoIndice, ...pontos, arquivo.slice(primeiro)], { type: 'video/webm' });
+  }
+
   /*
    * Uma "fonte" é o que vai virar figurinha:
    *   tipo      'video', 'imagem' (parada) ou 'animada' (GIF, WebP animado)
@@ -300,7 +388,7 @@
    *   quadro(t) devolve algo que o canvas sabe desenhar, no instante t
    */
   async function abrirVideo(arquivo) {
-    const url = URL.createObjectURL(arquivo);
+    const url = URL.createObjectURL(FIREFOX ? await comIndice(arquivo).catch(() => arquivo) : arquivo);
     const video = novoVideo(url);
     try {
       await carregar(video);
@@ -325,6 +413,7 @@
           await irPara(video, limitar(t, 0, ultimo));
           return video;
         },
+        percorrer: (opcoes) => percorrer(video, opcoes),
         fechar() {
           video.removeAttribute('src');
           video.load();
@@ -344,7 +433,7 @@
     return bitmaps.some((b) => {
       ctx.clearRect(0, 0, 128, 128);
       ctx.drawImage(b, 0, 0, 128, 128);
-      const { data } = ctx.getImageData(0, 0, 128, 128);
+      const data = nossos(ctx.getImageData(0, 0, 128, 128).data);
       for (let i = 3; i < data.length; i += 4) if (data[i] < 250) return true;
       return false;
     });
@@ -432,7 +521,8 @@
       };
       const aoBuscar = () => {
         buscou = true;
-        if (mostrou || !video.requestVideoFrameCallback) acabar();
+        // No Firefox o quadro já está pronto aqui, e em aba escondida a espera abaixo viraria 1 s.
+        if (mostrou || FIREFOX || !video.requestVideoFrameCallback) acabar();
         else setTimeout(acabar, 60); // mesmo quadro de antes: o aviso não vem
       };
       const aoErrar = () => acabar(new Error('O vídeo falhou no meio da leitura.'));
@@ -446,6 +536,43 @@
         });
       }
       video.currentTime = t;
+    });
+  }
+
+  /**
+   * Toca o vídeo (mudo) de um instante a outro e entrega os quadros conforme aparecem.
+   * O navegador pode pular quadros, ou parar de mostrar se a aba ficar escondida:
+   * quem chama confere o que faltou.
+   */
+  async function percorrer(video, { de, ate, taxa, sinal, aoQuadro }) {
+    if (!video.requestVideoFrameCallback || document.hidden) return;
+    await irPara(video, de);
+    await new Promise((ok) => {
+      let id = 0;
+      let vigia = 0;
+      const parar = () => {
+        clearTimeout(vigia);
+        video.cancelVideoFrameCallback(id);
+        video.removeEventListener('ended', parar);
+        sinal?.removeEventListener('abort', parar);
+        video.pause();
+        video.playbackRate = 1;
+        ok();
+      };
+      const proximo = () => {
+        clearTimeout(vigia);
+        vigia = setTimeout(parar, 1500);
+        id = video.requestVideoFrameCallback((_, { mediaTime }) => {
+          if (mediaTime >= ate) return parar();
+          aoQuadro(mediaTime, video);
+          proximo();
+        });
+      };
+      video.addEventListener('ended', parar);
+      sinal?.addEventListener('abort', parar);
+      video.playbackRate = taxa;
+      proximo();
+      video.play().catch(parar);
     });
   }
 
@@ -513,17 +640,17 @@
     const x = Math.ceil(r.x);
     const y = Math.ceil(r.y);
     ctx.fillRect(x, y, Math.floor(r.x + r.w) - x, Math.floor(r.y + r.h) - y);
-    const pixels = ctx.getImageData(0, 0, LADO, LADO);
+    const pixels = nossos(ctx.getImageData(0, 0, LADO, LADO).data);
     let furos = false;
-    for (let i = 3; i < pixels.data.length; i += 4) {
-      const a = Math.round((pixels.data[i] / 255) * 3) * 85;
-      pixels.data[i] = a;
+    for (let i = 3; i < pixels.length; i += 4) {
+      const a = Math.round((pixels[i] / 255) * 3) * 85;
+      pixels[i] = a;
       if (a < 255) furos = true;
     }
     if (!furos) return null;
-    ctx.putImageData(pixels, 0, 0);
+    ctx.putImageData(new ImageData(daPagina(pixels), LADO, LADO), 0, 0);
     const blob = await tela.convertToBlob({ type: 'image/webp', quality: 0.5 });
-    return lerPedacos(new Uint8Array(await blob.arrayBuffer())).find((p) => p.tipo === 'ALPH') ?? null;
+    return lerPedacos(await lerBytes(blob)).find((p) => p.tipo === 'ALPH') ?? null;
   }
 
   // ----------------------------------------------------------- compressão
@@ -533,30 +660,77 @@
     return Math.min(alvo, MAX_QUADROS / duracao);
   }
 
+  const BUSCA_LENTA = 100; // ms por quadro, na média das 3 últimas
+
   async function amostrar({ fonte, inicio, fim, fps, quadro, aoProgresso, sinal }) {
     const duracao = fim - inicio;
     const total = Math.max(1, Math.round(duracao * fps));
     const totalMs = Math.round(duracao * 1000);
+    const passo = duracao / total;
+    const instante = (i) => inicio + (i + 0.5) * passo;
     const tela = new OffscreenCanvas(LADO, LADO);
     const ctx = tela.getContext('2d', { alpha: Boolean(fonte.transparente) });
-    const quadros = [];
+    const pintar = (imagem) => (fonte.transparente ? desenhar : desenharCheio)(ctx, imagem, fonte, quadro);
+    const bitmaps = new Array(total);
+    let feitos = 0;
+    const guardar = async (i) => {
+      bitmaps[i] = await createImageBitmap(tela);
+      aoProgresso?.(++feitos / total);
+    };
+
+    /** Lê o resto tocando: de cada intervalo fica o quadro mais perto do meio. */
+    const lerTocando = async (primeiro) => {
+      const guardando = [];
+      let atual = -1;
+      let distancia = Infinity;
+      await fonte.percorrer({
+        de: inicio + primeiro * passo,
+        ate: fim,
+        taxa: limitar(passo / 0.034, 1, 4), // pelo menos dois quadros da tela por intervalo
+        sinal,
+        aoQuadro(t, video) {
+          const i = Math.floor((t - inicio) / passo);
+          if (i < primeiro || i >= total) return;
+          if (i !== atual) {
+            if (atual >= 0) guardando.push(guardar(atual));
+            atual = i;
+            distancia = Infinity;
+          }
+          const d = Math.abs(t - instante(i));
+          if (d >= distancia) return;
+          distancia = d;
+          pintar(video);
+        },
+      });
+      if (atual >= 0) guardando.push(guardar(atual));
+      await Promise.all(guardando);
+    };
+
     try {
+      const buscas = [];
+      let tocou = !fonte.percorrer;
       for (let i = 0; i < total; i++) {
         checar(sinal);
-        const imagem = await fonte.quadro(inicio + ((i + 0.5) * duracao) / total);
-        if (fonte.transparente) desenhar(ctx, imagem, fonte, quadro);
-        else desenharCheio(ctx, imagem, fonte, quadro);
-        quadros.push({
-          bitmap: await createImageBitmap(tela),
-          ms: Math.round(((i + 1) * totalMs) / total) - Math.round((i * totalMs) / total),
-        });
-        aoProgresso?.((i + 1) / total);
+        // O Firefox refaz o caminho desde o último quadro inteiro a cada busca: tocar sai bem mais rápido.
+        if (!tocou && buscas.length >= 3 && buscas.slice(-3).reduce((a, b) => a + b) > 3 * BUSCA_LENTA) {
+          tocou = true;
+          await lerTocando(i);
+          checar(sinal);
+        }
+        if (bitmaps[i]) continue;
+        const comeco = performance.now();
+        pintar(await fonte.quadro(instante(i)));
+        buscas.push(performance.now() - comeco);
+        await guardar(i);
       }
     } catch (e) {
-      quadros.forEach((q) => q.bitmap.close());
+      bitmaps.forEach((b) => b?.close());
       throw e;
     }
-    return quadros;
+    return bitmaps.map((bitmap, i) => ({
+      bitmap,
+      ms: Math.round(((i + 1) * totalMs) / total) - Math.round((i * totalMs) / total),
+    }));
   }
 
   async function comprimirQuadro(bitmap, { qualidade, escala, alfa, mascara }) {
@@ -582,8 +756,8 @@
       ctx.drawImage(bitmap, 0, 0);
     }
     const blob = await tela.convertToBlob({ type: 'image/webp', quality: qualidade });
-    if (blob.type !== 'image/webp') throw new Error('Este navegador não sabe gravar WebP. Use o Chrome, o Edge ou o Brave.');
-    const pedacos = lerPedacos(new Uint8Array(await blob.arrayBuffer())).filter((p) => ['ALPH', 'VP8 ', 'VP8L'].includes(p.tipo));
+    if (blob.type !== 'image/webp') throw new Error('Este navegador não sabe gravar WebP. Use o Chrome, o Edge, o Brave ou o Firefox.');
+    const pedacos = lerPedacos(await lerBytes(blob)).filter((p) => ['ALPH', 'VP8 ', 'VP8L'].includes(p.tipo));
     if (mascara) pedacos.unshift(mascara);
     return { pedacos, bytes: pedacos.reduce((n, p) => n + p.dados.length + 9, 24) };
   }

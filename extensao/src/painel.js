@@ -132,11 +132,13 @@
   // ------------------------------------------------------------ faixa de corte
 
   function picos(buffer, inicio, fim, n) {
-    const dados = buffer.getChannelData(0);
+    const primeira = Math.max(0, Math.floor(inicio * buffer.sampleRate));
+    const dados = new Float32Array(Math.max(0, Math.min(buffer.length, Math.ceil(fim * buffer.sampleRate)) - primeira));
+    if (dados.length) buffer.copyFromChannel(dados, 0, primeira);
     const saida = new Float32Array(n);
     for (let i = 0; i < n; i++) {
-      const a = Math.floor((inicio + ((fim - inicio) * i) / n) * buffer.sampleRate);
-      const b = Math.floor((inicio + ((fim - inicio) * (i + 1)) / n) * buffer.sampleRate);
+      const a = Math.floor((inicio + ((fim - inicio) * i) / n) * buffer.sampleRate) - primeira;
+      const b = Math.floor((inicio + ((fim - inicio) * (i + 1)) / n) * buffer.sampleRate) - primeira;
       const passo = Math.max(1, Math.floor((b - a) / 96));
       let maior = 0;
       for (let j = Math.max(0, a); j < b && j < dados.length; j += passo) {

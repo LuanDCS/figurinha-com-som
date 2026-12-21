@@ -13,8 +13,11 @@ vai só para a conversa que está aberta.
 
 ## Instalar
 
-Funciona no Chrome e no Edge a partir da versão 111, e no Brave e no Opera atuais. O aplicativo do
-WhatsApp para Windows não aceita extensão: use o site.
+Funciona no Chrome e no Edge a partir da versão 121, no Brave e no Opera atuais, e no Firefox a
+partir da versão 140. O arquivo é o mesmo para todos. O aplicativo do WhatsApp para Windows não
+aceita extensão: use o site.
+
+### Chrome, Edge, Brave e Opera
 
 1. Baixe o [figurinha-com-som.zip](https://github.com/LuanDCS/figurinha-com-som/releases/latest/download/figurinha-com-som.zip)
    do [último release](https://github.com/LuanDCS/figurinha-com-som/releases/latest) e extraia.
@@ -26,6 +29,19 @@ WhatsApp para Windows não aceita extensão: use o site.
 O navegador lê a extensão direto dessa pasta, então ela precisa continuar no mesmo lugar. Para
 atualizar, troque o conteúdo da pasta pelo do zip novo e clique em recarregar no cartão da extensão,
 em `chrome://extensions`.
+
+### Firefox
+
+1. Baixe o [figurinha-com-som.zip](https://github.com/LuanDCS/figurinha-com-som/releases/latest/download/figurinha-com-som.zip).
+   Não precisa extrair.
+2. Abra `about:debugging#/runtime/this-firefox`.
+3. Clique em **Carregar extensão temporária** e escolha o zip.
+4. Abra `https://web.whatsapp.com`. Aparece a mesma aba verde na borda direita.
+
+O Firefox comum só guarda extensão assinada pela Mozilla, e esta ainda não é. Por isso ela sai quando
+o Firefox fecha: ao abrir de novo, repita os passos 2 e 3. No Firefox ESR, no Developer Edition e no
+Nightly dá para deixar instalada: em `about:config`, mude `xpinstall.signatures.required` para
+`false` e instale o zip em `about:addons`, pela engrenagem, na opção de instalar de um arquivo.
 
 ## Usar
 
@@ -95,9 +111,9 @@ e não manda nada para fora do WhatsApp.
 
 ## Testar
 
-Precisa de Node 22 ou mais novo, Chrome instalado, `ffmpeg` e `ffprobe` no PATH, e Python com
-Pillow. Os testes abrem um Chrome à parte, sem janela e com perfil descartável, na tela de entrada
-do WhatsApp Web de verdade. Não entram em conta nenhuma e não enviam nada.
+Precisa de Node 22 ou mais novo, Chrome ou Firefox instalado, `ffmpeg` e `ffprobe` no PATH, e Python
+com Pillow. Os testes abrem um navegador à parte, sem janela e com perfil descartável, na tela de
+entrada do WhatsApp Web de verdade. Não entram em conta nenhuma e não enviam nada.
 
 ```powershell
 node testes\testar.mjs "C:\caminho\do\video.mp4"
@@ -107,9 +123,12 @@ node testes\testar.mjs "C:\caminho\do\video.mp4"
 node testes\cenarios.mjs
 ```
 
+Os dois rodam no Chrome. Com `--firefox` no fim, rodam no Firefox. Se o navegador estiver fora do
+lugar de sempre, aponte o executável na variável `CHROME` ou `FIREFOX`.
+
 O primeiro faz o caminho inteiro com um vídeo: passa a figurinha pelo código real de envio do
 WhatsApp e depois pelo de quem recebe, até o som tocar na conversa (só a rede e o banco são de
 mentira). Rode de novo quando o WhatsApp Web atualizar: ele também confere se tudo que a extensão
 usa continua existindo. O segundo cobre os outros casos: vídeo em pé, sem som, com outro áudio,
 foto, GIF, vídeo longo, cancelar no meio e arquivo que não serve. As fotos e os arquivos ficam em
-`testes\saida`.
+`testes\saida`, em uma pasta para cada navegador.
